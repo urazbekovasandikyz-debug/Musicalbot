@@ -1,6 +1,7 @@
 """Search and extract audio via the maintained yt-dlp CLI."""
 import asyncio
 import json
+import logging
 import os
 import re
 import signal
@@ -11,9 +12,38 @@ from pathlib import Path
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}", re.ASCII)
 MAX_AUDIO = 49_000_000
 MAX_DURATION = 30 * 60
+LOGGER = logging.getLogger(__name__)
 
 class MediaError(Exception):
     pass
+
+def diagnose_ytdlp(stderr, stdout=b""):
+    """Return an allowlisted category; never log output containing URLs or user data."""
+    error = (stderr + b"\n" + stdout).decode("utf-8", errors="replace").casefold()
+    if any(word in error for word in ("confirm you're not a bot", "confirm you’re not a bot",
+                                      "sign in to confirm your age", "login_required",
+                                      "sign in to confirm", "login required", "http error 401")):
+        return "youtube sign-in required"
+    if any(word in error for word in ("http error 403", "http error 429",
+                                      "too many requests", "rate-limit")):
+        return "upstream access limited"
+    if any(word in error for word in ("ffmpeg not found", "ffprobe and ffmpeg not found",
+                                      "postprocessing:", "conversion failed")):
+        return "conversion error"
+    if any(word in error for word in ("filesize is larger", "larger than max",
+                                      "does not pass filter")):
+        return "duration or size limit"
+    if any(word in error for word in ("no video formats", "requested format is not available",
+                                      "no supported javascript runtime", "jsc challenge")):
+        return "audio format unavailable"
+    if any(word in error for word in ("private video", "video unavailable",
+                                      "not available in your country", "members-only")):
+        return "video unavailable"
+    if any(word in error for word in ("certificate_verify_failed", "certificate verify failed",
+                                      "timed out", "temporary failure in name resolution")):
+        return "upstream connection failed"
+    return "unclassified downloader error"
+
 
 def video_url(video_id):
     if not VIDEO_ID.fullmatch(video_id):
@@ -37,7 +67,7 @@ async def run_ytdlp(*args, timeout):
         env=env, start_new_session=(os.name == "posix"),
     )
     try:
-        stdout, _ = await asyncio.wait_for(process.communicate(), timeout)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
     except (asyncio.TimeoutError, asyncio.CancelledError):
         try:
             if os.name == "posix":
@@ -49,7 +79,9 @@ async def run_ytdlp(*args, timeout):
         await process.communicate()
         raise
     if process.returncode:
-        raise MediaError("yt-dlp did not complete the request")
+        reason = diagnose_ytdlp(stderr, stdout)
+        LOGGER.warning("Audio downloader status: %s", reason)
+        raise MediaError(reason)
     return stdout
 
 async def search(query):
@@ -81,5 +113,6 @@ async def download(video_id, directory):
     )
     target = Path(directory) / "audio.mp3"
     if not target.is_file() or not 0 < target.stat().st_size <= MAX_AUDIO:
+        LOGGER.warning("Audio downloader status: no playable MP3 after conversion")
         raise MediaError("No playable file within the Telegram size limit")
     return target
