@@ -3,6 +3,7 @@ from tempfile import TemporaryDirectory
 from collections import OrderedDict
 import shutil
 import youtube
+import openmusic
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile, BotCommand, BotCommandScopeChat
@@ -19,6 +20,7 @@ SEARCH_SLOTS = asyncio.Semaphore(4)
 DOWNLOAD_SLOTS = asyncio.Semaphore(2)
 BUSY = set()
 TRACKS = OrderedDict()
+OPEN_TRACKS = OrderedDict()
 ALLOWED_USERS = None
 
 EXTRA = {
@@ -29,6 +31,18 @@ EXTRA = {
            'MP3 жіберілмеді. Түпнұсқасын YouTube-та ашуға болады.', 'YouTube-та ашу'],
     'en': ['Downloading audio…', 'Your previous request is still running.',
            'Could not send the MP3. You can open the original on YouTube.', 'Open on YouTube'],
+}
+
+OPEN_COPY = {
+    'ru': ('🎵 MP3 из открытого каталога', '▶️ YouTube', 'В открытом каталоге нет MP3 по этому запросу.',
+           'Открытый каталог временно недоступен.', 'Список устарел. Напиши запрос ещё раз.',
+           'Не удалось отправить MP3. Попробуй позже.', 'Источник', 'Преобразовано в MP3.'),
+    'kk': ('🎵 Ашық каталогтан MP3', '▶️ YouTube', 'Ашық каталогта бұл сұрауға сай MP3 жоқ.',
+           'Ашық каталог уақытша қолжетімсіз.', 'Тізім ескірді. Сұрауды қайта жаз.',
+           'MP3 жіберілмеді. Кейінірек қайталап көр.', 'Дереккөз', 'MP3 форматына түрлендірілді.'),
+    'en': ('🎵 MP3 from the open catalog', '▶️ YouTube', 'No MP3 matches in the open catalog.',
+           'The open catalog is temporarily unavailable.', 'Results expired. Search again.',
+           'Could not send the MP3. Try again later.', 'Source', 'Converted to MP3.'),
 }
 
 def remember(uid, key, track):
@@ -156,19 +170,73 @@ async def search(m: Message, bot: Bot):
     BUSY.add(uid)
     try:
         async with SEARCH_SLOTS:
-            results = await youtube.search(query[:160])
-        if not results:
-            return await m.answer(T[code][1])
-        buttons = []
-        for key, (name, artist) in results.items():
-            remember(uid, key, (name, artist))
-            buttons.append([btn(f'{name} · {artist}'[:62], f'play:{key}')])
-        await m.answer('🎵', reply_markup=kb(buttons))
+            videos, audio = await asyncio.gather(
+                youtube.search(query[:160]), openmusic.search(query[:160]), return_exceptions=True)
+        label = OPEN_COPY[code]
+        buttons, sections = [], []
+        if isinstance(audio, BaseException):
+            logger.warning('Open catalog search failed: %s', type(audio).__name__)
+            audio = {}
+            sections.append(label[3])
+        elif audio:
+            sections.append(label[0])
+            for key, track in audio.items():
+                cache_key = (uid, key)
+                OPEN_TRACKS[cache_key] = track
+                OPEN_TRACKS.move_to_end(cache_key)
+                if len(OPEN_TRACKS) > 2048:
+                    OPEN_TRACKS.popitem(last=False)
+                buttons.append([btn(f'🎵 MP3 · {track.name} · {track.author}'[:64], f'open:{key}')])
+        else:
+            sections.append(label[2])
+        if isinstance(videos, BaseException):
+            logger.warning('YouTube search failed: %s', type(videos).__name__)
+        elif videos:
+            sections.append(label[1])
+            for key, (name, artist) in videos.items():
+                remember(uid, key, (name, artist))
+                buttons.append([btn(f'▶️ {name} · {artist}'[:64], f'play:{key}')])
+        await m.answer('\n'.join(sections), reply_markup=kb(buttons) if buttons else None)
     except Exception as exc:
         logger.warning('Search failed: %s', type(exc).__name__)
         await m.answer(T[code][4])
     finally:
         BUSY.discard(uid)
+
+async def send_open_audio(c, track, code):
+    uid = c.from_user.id
+    strings = EXTRA[code]
+    if uid in BUSY or DOWNLOAD_SLOTS.locked():
+        return await c.answer(strings[1], show_alert=True)
+    BUSY.add(uid)
+    try:
+        await c.answer(strings[0])
+        async with DOWNLOAD_SLOTS:
+            with TemporaryDirectory(prefix='musicbot-open-') as temp:
+                path = await openmusic.download(track, temp)
+                labels = OPEN_COPY[code]
+                credit = f'{track.name} · {track.author}' if track.author else track.name
+                caption = f'{credit}\n{track.licence}: {track.licence_url}\n{labels[6]}: {track.source}\n{labels[7]}'
+                await c.message.answer_audio(FSInputFile(path, filename='track.mp3'),
+                                             title=track.name[:64], performer=track.author[:64] or None,
+                                             caption=caption)
+        logger.info('Open MP3 delivered')
+    except Exception as exc:
+        logger.warning('Open MP3 failed: %s', type(exc).__name__)
+        await c.message.answer(OPEN_COPY[code][5])
+    finally:
+        BUSY.discard(uid)
+
+@dp.callback_query(F.data.startswith('open:'))
+async def play_open(c: CallbackQuery, bot: Bot):
+    uid = c.from_user.id
+    if not can_use(uid) or not isinstance(c.message, Message) or c.message.chat.type != 'private':
+        return await c.answer()
+    code = await language(bot, uid)
+    track = OPEN_TRACKS.get((uid, c.data.split(':', 1)[1]))
+    if not track:
+        return await c.answer(OPEN_COPY[code][4], show_alert=True)
+    await send_open_audio(c, track, code)
 
 @dp.callback_query(F.data.startswith('play:'))
 async def play(c: CallbackQuery, bot: Bot):
@@ -179,29 +247,19 @@ async def play(c: CallbackQuery, bot: Bot):
     track = previous_track(uid, key)
     code = await language(bot, uid)
     if not youtube.VIDEO_ID.fullmatch(key) or not track:
-        return await c.answer(T[code][4], show_alert=True)
-    strings = EXTRA[code]
-    if uid in BUSY or DOWNLOAD_SLOTS.locked():
-        return await c.answer(strings[1], show_alert=True)
-    BUSY.add(uid)
-    try:
-        await c.answer(strings[0])
-        async with DOWNLOAD_SLOTS:
-            with TemporaryDirectory(prefix='musicbot-') as temp:
-                path = await youtube.download(key, temp)
-                name, artist = track
-                await c.message.answer_audio(
-                    FSInputFile(path, filename='track.mp3'),
-                    title=name[:64], performer=artist[:64],
-                    caption=youtube.video_url(key),
-                    reply_markup=kb([[btn('⭐', f'save:{key}')]]),
-                )
-    except Exception as exc:
-        logger.warning('Audio failed: %s', type(exc).__name__)
-        link = InlineKeyboardButton(text=strings[3], url=youtube.video_url(key))
-        await c.message.answer(strings[2], reply_markup=kb([[link]]))
-    finally:
-        BUSY.discard(uid)
+        return await c.answer(OPEN_COPY[code][4], show_alert=True)
+    name, artist = track
+    title_key, artist_key = openmusic.canonical(name), openmusic.canonical(artist)
+    # Never send a similarly named file in place of the selected recording.
+    match = next((entry for (owner, _), entry in reversed(OPEN_TRACKS.items())
+                  if owner == uid and title_key and artist_key and artist != 'YouTube'
+                  and openmusic.canonical(entry.name) == title_key
+                  and openmusic.canonical(entry.author) == artist_key), None)
+    if match:
+        return await send_open_audio(c, match, code)
+    await c.answer()
+    link = InlineKeyboardButton(text=EXTRA[code][3], url=youtube.video_url(key))
+    await c.message.answer(f'{name} · {artist}', reply_markup=kb([[link, btn('⭐', f'save:{key}')]]))
 
 @dp.callback_query(F.data.startswith('save:'))
 async def save(c: CallbackQuery, bot: Bot):

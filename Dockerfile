@@ -6,6 +6,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY bot.py youtube.py webhook.py ./
+COPY bot.py youtube.py openmusic.py webhook.py ./
 ENV PYTHONUNBUFFERED=1
 CMD ["python", "webhook.py"]
