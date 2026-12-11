@@ -50,6 +50,11 @@ def build_app(*, token=None, public_url=None):
         if not success:
             raise RuntimeError("Telegram did not accept the webhook")
         LOGGER.info("Telegram webhook registered")
+        try:
+            profile = await api.get_me(request_timeout=5)
+            LOGGER.info("Telegram bot public profile: id=%s username=@%s", profile.id, profile.username)
+        except Exception as exc:
+            LOGGER.info("Telegram bot profile unavailable (%s)", type(exc).__name__)
 
     app.on_startup.append(configure_webhook)
     SimpleRequestHandler(dispatcher=dp, bot=api, handle_in_background=True,
