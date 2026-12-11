@@ -248,8 +248,17 @@ async def find_selected_mp3(name, artist, duration):
     title, title_key, artists = selection_keys(name, artist)
     if not title_key or not artists:
         return None
-    candidates = await openmusic.search(title[:160], max_results=20)
-    for entry in candidates.values():
+    commons, archive = await asyncio.gather(
+        openmusic.search(title[:160], max_results=20),
+        openmusic.archive_search(title, sorted(artists)[0]),
+        return_exceptions=True,
+    )
+    if isinstance(commons, Exception) and isinstance(archive, Exception):
+        raise RuntimeError('No MP3 catalog is available')
+    candidates = list(commons.values()) if isinstance(commons, dict) else []
+    if isinstance(archive, list):
+        candidates.extend(archive)
+    for entry in candidates:
         if (openmusic.canonical(entry.name) != title_key
                 or openmusic.canonical(entry.author) not in artists):
             continue
@@ -265,10 +274,12 @@ async def deliver_open_audio(c, track, code):
         path = await openmusic.download(track, temp)
         labels = OPEN_COPY[code]
         credit = f'{track.name} · {track.author}' if track.author else track.name
-        caption = f'{credit}\n{track.licence}: {track.licence_url}\n{labels[6]}: {track.source}\n{labels[7]}'
+        caption = f'{credit}\n{track.licence}: {track.licence_url}\n{labels[6]}: {track.source}'
+        if not track.url.startswith(openmusic.ARCHIVE_ORIGIN + '/download/'):
+            caption += '\n' + labels[7]
         await c.message.answer_audio(FSInputFile(path, filename='track.mp3'),
                                      title=track.name[:64], performer=track.author[:64] or None,
-                                     caption=caption)
+                                     caption=caption.strip())
     logger.info('Open MP3 delivered')
 
 @dp.callback_query(F.data.startswith('open:'))

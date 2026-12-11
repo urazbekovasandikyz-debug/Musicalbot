@@ -1,10 +1,11 @@
 """Search Wikimedia Commons for openly licensed audio and convert to MP3."""
 import asyncio
 import html
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 
@@ -107,7 +108,157 @@ async def search(query, *, max_results=5):
             break
     return result
 
+ARCHIVE_ORIGIN = "https://archive.org"
+ARCHIVE_LIMIT = 44_000_000
+ARCHIVE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+ARCHIVE_HOST = re.compile(r"(?:ia|dn)[0-9]+(?:\.(?:us|ca|eu))?\.archive\.org")
+
+def archive_license(raw):
+    if not isinstance(raw, str):
+        return None
+    u = urlsplit(raw)
+    if u.scheme not in {"http", "https"} or u.netloc != "creativecommons.org":
+        return None
+    path = u.path.rstrip("/") + "/"
+    for key, url in LICENCES.items():
+        if key == "Public domain":
+            continue
+        if path == urlsplit(url).path:
+            return key, url
+    return None
+
+def archive_tracks(record, item):
+    meta = record.get("metadata") or {}
+    collections = meta.get("collection", [])
+    if isinstance(collections, str):
+        collections = [collections]
+    license_info = archive_license(meta.get("licenseurl"))
+    if ("netlabels" not in collections or meta.get("identifier") != item
+            or meta.get("mediatype") != "audio" or not license_info
+            or meta.get("access-restricted-item") in ("true", True)):
+        return []
+    license_name, license_url = license_info
+    result = []
+    for f in (record.get("files") or [])[:500]:
+        filename = f.get("name", "")
+        if (not isinstance(filename, str) or not filename.lower().endswith(".mp3")
+                or "/" in filename or "\\" in filename or f.get("source") != "original"
+                or f.get("private") in ("true", True)
+                or f.get("format") not in {"MP3", "64Kbps MP3", "128Kbps MP3", "VBR MP3", "320Kbps MP3"}):
+            continue
+        name, artist = cleaned(f.get("title") or ""), cleaned(f.get("artist") or meta.get("creator") or "")
+        try:
+            seconds, size = float(f["length"]), int(f["size"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not name or not artist or not 10 <= seconds <= 1800 or not 0 < size <= ARCHIVE_LIMIT:
+            continue
+        result.append(Track(name[:100], artist[:160], license_name, license_url,
+                            f"{ARCHIVE_ORIGIN}/details/{item}",
+                            f"{ARCHIVE_ORIGIN}/download/{item}/{quote(filename, safe='')}", seconds))
+    return result
+
+async def archive_json(response, size_limit):
+    result = bytearray()
+    async for chunk in response.content.iter_chunked(65536):
+        result.extend(chunk)
+        if len(result) > size_limit:
+            raise RuntimeError("Netlabels metadata exceeds limit")
+    return json.loads(result)
+
+async def archive_search(title, artist=""):
+    title, artist = canonical(title)[:120], canonical(artist)[:120]
+    clauses = []
+    if artist:
+        clauses.append(f'(creator:"{artist}" OR title:"{artist}")')
+    if title:
+        clauses.append(f'title:"{title}"')
+    if not clauses:
+        return []
+    async with session(7) as client:
+        async def lookup(clause):
+            async with client.get(
+                ARCHIVE_ORIGIN + "/advancedsearch.php",
+                params={"q": f"collection:netlabels AND mediatype:audio AND {clause}",
+                        "fl[]": "identifier", "rows": 5, "output": "json"},
+                allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    raise RuntimeError("Netlabels search unavailable")
+                found = await archive_json(response, 128_000)
+                return [row.get("identifier", "") for row in found.get("response", {}).get("docs", [])]
+        async def read(item):
+            async with client.get(ARCHIVE_ORIGIN + "/metadata/" + item, allow_redirects=False) as response:
+                if response.status != 200:
+                    return []
+                return archive_tracks(await archive_json(response, 2_000_000), item)
+        lists = await asyncio.gather(*(lookup(clause) for clause in clauses), return_exceptions=True)
+        if all(isinstance(rows, Exception) for rows in lists):
+            raise RuntimeError("Netlabels search unavailable")
+        ids = list(dict.fromkeys(item for rows in lists if isinstance(rows, list) for item in rows
+                                 if isinstance(item, str) and ARCHIVE_ID.fullmatch(item)))[:7]
+        chunks = await asyncio.gather(*(read(item) for item in ids
+                                        if isinstance(item, str) and ARCHIVE_ID.fullmatch(item)),
+                                      return_exceptions=True)
+    return [entry for chunk in chunks if isinstance(chunk, list) for entry in chunk]
+
+def archive_media(url, initial=False):
+    u = urlsplit(url)
+    if u.scheme != "https" or u.netloc != u.hostname:
+        raise ValueError("Unexpected Netlabels media host")
+    if u.hostname == "archive.org" and u.path.startswith("/download/"):
+        return
+    if not initial and ARCHIVE_HOST.fullmatch(u.hostname or "") and "/items/" in u.path:
+        return
+    raise ValueError("Unexpected Netlabels media URL")
+
+async def download_archive(track, directory):
+    url = track.url
+    archive_media(url, initial=True)
+    path = Path(directory) / "track.mp3"
+    size = 0
+    async with session(45) as client:
+        for _ in range(4):
+            archive_media(url)
+            async with client.get(url, allow_redirects=False) as response:
+                if response.status in {301, 302, 303, 307, 308} and response.headers.get("Location"):
+                    url = urljoin(url, response.headers["Location"])
+                    continue
+                if response.status != 200 or (response.content_length or 0) > ARCHIVE_LIMIT:
+                    raise RuntimeError("Netlabels file unavailable")
+                with path.open("wb") as out:
+                    async for chunk in response.content.iter_chunked(65536):
+                        size += len(chunk)
+                        if size > ARCHIVE_LIMIT:
+                            raise RuntimeError("Netlabels file exceeds limit")
+                        out.write(chunk)
+                break
+        else:
+            raise RuntimeError("Too many Netlabels redirects")
+    if not size:
+        raise RuntimeError("Empty Netlabels file")
+    probe = await asyncio.create_subprocess_exec(
+        "ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-f", "mp3",
+        "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0",
+        str(path), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        data, _ = await asyncio.wait_for(probe.communicate(), 8)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        try:
+            probe.kill()
+        except ProcessLookupError:
+            pass
+        await probe.wait()
+        raise
+    if probe.returncode or data.strip() != b"mp3":
+        raise RuntimeError("Not an MP3")
+    return path
+
 async def download(track, directory):
+    if track.url.startswith(ARCHIVE_ORIGIN + "/download/"):
+        return await download_archive(track, directory)
+
     src, dst = Path(directory) / "source.audio", Path(directory) / "track.mp3"
     size = 0
     async with session(30) as client:
