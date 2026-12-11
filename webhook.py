@@ -1,8 +1,11 @@
 """Render web process; Telegram webhooks wake the free instance on demand."""
+import asyncio
 import hashlib
 import hmac
 import logging
 import os
+import time
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 from aiohttp import web
@@ -57,6 +60,25 @@ def build_app(*, token=None, public_url=None):
             LOGGER.info("Telegram bot profile unavailable (%s)", type(exc).__name__)
 
     app.on_startup.append(configure_webhook)
+    # One-time production check with the upstream downloader's own test clip.
+    if os.getenv("RENDER") == "true" and time.time() < 1796979882:
+        async def probe_audio():
+            try:
+                with TemporaryDirectory(prefix="musicbot-probe-") as directory:
+                    await asyncio.wait_for(music.youtube.download("BaW_jenozKc", directory), 35)
+                LOGGER.info("MP3 probe: conversion successful")
+            except music.youtube.MediaError:
+                LOGGER.warning("MP3 probe: media error (see downloader status)")
+            except Exception as exc:
+                LOGGER.warning("MP3 probe: %s", type(exc).__name__)
+
+        async def probe_lifecycle(_):
+            task = asyncio.create_task(probe_audio())
+            yield
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        app.cleanup_ctx.append(probe_lifecycle)
     SimpleRequestHandler(dispatcher=dp, bot=api, handle_in_background=True,
                          secret_token=secret).register(app, path=PATH)
     setup_application(app, dp, bot=api)
