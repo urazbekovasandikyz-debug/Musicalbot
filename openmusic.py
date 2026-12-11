@@ -29,6 +29,7 @@ class Track:
     licence_url: str
     source: str
     url: str
+    duration: float
 
 def cleaned(s):
     return " ".join(html.unescape(re.sub(r"<[^>]*>", " ", str(s))).split())
@@ -73,13 +74,13 @@ def decode(page):
             return None
         licence_url = "https://creativecommons.org" + raw_license.path
     return Track(name[:100], author[:160], lic, licence_url,
-                 f"https://commons.wikimedia.org/wiki/Special:Redirect/page/{pid}", url)
+                 f"https://commons.wikimedia.org/wiki/Special:Redirect/page/{pid}", url, duration)
 
 def session(seconds):
     return aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=seconds),
                                  headers={"User-Agent": USER_AGENT}, trust_env=True)
 
-async def search(query):
+async def search(query, *, max_results=5):
     query = canonical(query)[:160]
     if not query:
         return {}
@@ -102,7 +103,7 @@ async def search(query):
         track = decode(page)
         if track:
             result[str(page["pageid"])] = track
-        if len(result) >= 5:
+        if len(result) >= max_results:
             break
     return result
 

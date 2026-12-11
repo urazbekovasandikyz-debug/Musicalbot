@@ -99,7 +99,8 @@ async def search(query):
             continue
         if isinstance(duration, (int, float)) and duration > MAX_DURATION:
             continue
-        result.setdefault(key, (name, row.get("channel") or row.get("uploader") or "YouTube"))
+        result.setdefault(key, (name, row.get("channel") or row.get("uploader") or "YouTube",
+                                duration if isinstance(duration, (int, float)) and duration > 0 else None))
     return result
 
 async def download(video_id, directory):

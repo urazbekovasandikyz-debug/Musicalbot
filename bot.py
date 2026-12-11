@@ -1,11 +1,11 @@
-import os, asyncio, logging
+import os, asyncio, logging, re
 from tempfile import TemporaryDirectory
 from collections import OrderedDict
 import shutil
 import youtube
 import openmusic
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import CommandStart, Command, CommandObject
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile, BotCommand, BotCommandScopeChat
 from dotenv import load_dotenv
 import sqlite3
@@ -13,6 +13,9 @@ load_dotenv()
 db=sqlite3.connect(os.getenv('BOT_DB_PATH', 'bot.db'))
 db.execute('CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, lang TEXT)')
 db.execute('CREATE TABLE IF NOT EXISTS yt_favorites (uid INTEGER, track TEXT, title TEXT, PRIMARY KEY(uid,track))')
+if 'artist' not in {row[1] for row in db.execute('PRAGMA table_info(yt_favorites)')}:
+    db.execute('ALTER TABLE yt_favorites ADD COLUMN artist TEXT')
+    db.execute('ALTER TABLE yt_favorites ADD COLUMN duration REAL')
 db.commit()
 dp=Dispatcher()
 logger = logging.getLogger(__name__)
@@ -43,6 +46,15 @@ OPEN_COPY = {
     'en': ('🎵 MP3 from the open catalog', '▶️ YouTube', 'No MP3 matches in the open catalog.',
            'The open catalog is temporarily unavailable.', 'Results expired. Search again.',
            'Could not send the MP3. Try again later.', 'Source', 'Converted to MP3.'),
+}
+
+SELECT_COPY = {
+    'ru': ('Выбери трек. После выбора поищу MP3.', 'Ищу MP3 этого трека…',
+           'Этот трек не нашёл в открытом каталоге MP3.', 'Напиши /mp3 и название трека.'),
+    'kk': ('Тректі таңда. Содан кейін MP3 іздеймін.', 'Осы тректің MP3 файлын іздеп жатырмын…',
+           'Бұл трек ашық MP3 каталогында табылмады.', '/mp3 және трек атауын жаз.'),
+    'en': ('Choose a track. I’ll look for its MP3.', 'Looking for this track’s MP3…',
+           'This track wasn’t found in the open MP3 catalog.', 'Type /mp3 and a track name.'),
 }
 
 def remember(uid, key, track):
@@ -88,8 +100,9 @@ async def language(api, uid):
 def previous_track(uid, key):
     if (uid, key) in TRACKS:
         return TRACKS[(uid, key)]
-    row = db.execute('SELECT title FROM yt_favorites WHERE uid=? AND track=?', (uid, key)).fetchone()
-    return (row[0], 'YouTube') if row else None
+    row = db.execute('SELECT title,artist,duration FROM yt_favorites WHERE uid=? AND track=?',
+                     (uid, key)).fetchone()
+    return (row[0], row[1] or 'YouTube', row[2]) if row else None
 
 T={'ru':['Напиши название песни или исполнителя','Ничего не найдено','Избранное','Сохранено','Не удалось получить аудио','Выбери язык'],'kk':['Әннің немесе орындаушының атын жаз','Ештеңе табылмады','Таңдаулылар','Сақталды','Аудионы алу мүмкін болмады','Тілді таңда'],'en':['Send a song or artist name','No results','Favorites','Saved','Audio unavailable','Choose language']}
 def kb(rows): return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -156,6 +169,39 @@ async def setlang(c: CallbackQuery, bot: Bot):
 async def favorites(m: Message, bot: Bot):
  if not m.from_user or m.chat.type != 'private' or not can_use(m.from_user.id): return
  rows=db.execute('SELECT track,title FROM yt_favorites WHERE uid=? LIMIT 30',(m.from_user.id,)).fetchall(); await m.answer(T[await language(bot, m.from_user.id)][2],reply_markup=kb([[btn(t[:60],'play:'+i)] for i,t in rows]) if rows else None)
+@dp.message(Command('mp3'))
+async def open_search(m: Message, bot: Bot, command: CommandObject):
+    if not m.from_user or m.chat.type != 'private' or not can_use(m.from_user.id):
+        return
+    uid = m.from_user.id
+    code = await language(bot, uid)
+    query = (command.args or '').strip()
+    if not query:
+        return await m.answer(SELECT_COPY[code][3])
+    if uid in BUSY or SEARCH_SLOTS.locked():
+        return await m.answer(EXTRA[code][1])
+    BUSY.add(uid)
+    try:
+        async with SEARCH_SLOTS:
+            audio = await openmusic.search(query[:160])
+        label = OPEN_COPY[code]
+        if not audio:
+            return await m.answer(label[2])
+        buttons = []
+        for key, track in audio.items():
+            cache_key = (uid, key)
+            OPEN_TRACKS[cache_key] = track
+            OPEN_TRACKS.move_to_end(cache_key)
+            if len(OPEN_TRACKS) > 2048:
+                OPEN_TRACKS.popitem(last=False)
+            buttons.append([btn(f'🎵 MP3 · {track.name} · {track.author}'[:64], f'open:{key}')])
+        await m.answer(label[0], reply_markup=kb(buttons))
+    except Exception as exc:
+        logger.warning('Open catalog search failed: %s', type(exc).__name__)
+        await m.answer(OPEN_COPY[code][3])
+    finally:
+        BUSY.discard(uid)
+
 @dp.message(F.text)
 async def search(m: Message, bot: Bot):
     if not m.from_user or m.chat.type != 'private' or not can_use(m.from_user.id):
@@ -170,62 +216,60 @@ async def search(m: Message, bot: Bot):
     BUSY.add(uid)
     try:
         async with SEARCH_SLOTS:
-            videos, audio = await asyncio.gather(
-                youtube.search(query[:160]), openmusic.search(query[:160]), return_exceptions=True)
-        label = OPEN_COPY[code]
-        buttons, sections = [], []
-        if isinstance(audio, BaseException):
-            logger.warning('Open catalog search failed: %s', type(audio).__name__)
-            audio = {}
-            sections.append(label[3])
-        elif audio:
-            sections.append(label[0])
-            for key, track in audio.items():
-                cache_key = (uid, key)
-                OPEN_TRACKS[cache_key] = track
-                OPEN_TRACKS.move_to_end(cache_key)
-                if len(OPEN_TRACKS) > 2048:
-                    OPEN_TRACKS.popitem(last=False)
-                buttons.append([btn(f'🎵 MP3 · {track.name} · {track.author}'[:64], f'open:{key}')])
-        else:
-            sections.append(label[2])
-        if isinstance(videos, BaseException):
-            logger.warning('YouTube search failed: %s', type(videos).__name__)
-        elif videos:
-            sections.append(label[1])
-            for key, (name, artist) in videos.items():
-                remember(uid, key, (name, artist))
-                buttons.append([btn(f'▶️ {name} · {artist}'[:64], f'play:{key}')])
-        await m.answer('\n'.join(sections), reply_markup=kb(buttons) if buttons else None)
+            videos = await youtube.search(query[:160])
+        if not videos:
+            return await m.answer(T[code][1])
+        buttons = []
+        for key, track in videos.items():
+            name, artist, _ = track
+            remember(uid, key, track)
+            buttons.append([btn(f'{name} · {artist}'[:64], f'play:{key}')])
+        await m.answer(SELECT_COPY[code][0], reply_markup=kb(buttons))
     except Exception as exc:
-        logger.warning('Search failed: %s', type(exc).__name__)
+        logger.warning('YouTube search failed: %s', type(exc).__name__)
         await m.answer(T[code][4])
     finally:
         BUSY.discard(uid)
 
-async def send_open_audio(c, track, code):
-    uid = c.from_user.id
-    strings = EXTRA[code]
-    if uid in BUSY or DOWNLOAD_SLOTS.locked():
-        return await c.answer(strings[1], show_alert=True)
-    BUSY.add(uid)
-    try:
-        await c.answer(strings[0])
-        async with DOWNLOAD_SLOTS:
-            with TemporaryDirectory(prefix='musicbot-open-') as temp:
-                path = await openmusic.download(track, temp)
-                labels = OPEN_COPY[code]
-                credit = f'{track.name} · {track.author}' if track.author else track.name
-                caption = f'{credit}\n{track.licence}: {track.licence_url}\n{labels[6]}: {track.source}\n{labels[7]}'
-                await c.message.answer_audio(FSInputFile(path, filename='track.mp3'),
-                                             title=track.name[:64], performer=track.author[:64] or None,
-                                             caption=caption)
-        logger.info('Open MP3 delivered')
-    except Exception as exc:
-        logger.warning('Open MP3 failed: %s', type(exc).__name__)
-        await c.message.answer(OPEN_COPY[code][5])
-    finally:
-        BUSY.discard(uid)
+def selection_keys(title, channel):
+    # Remove only video presentation labels; keep remix, live and version qualifiers.
+    title = re.sub(r'\s*[\[(](?:official (?:music )?video|official audio|lyric video|lyrics|visualizer)[\])]\s*$',
+                   '', title, flags=re.I)
+    channel = re.sub(r'\s*-\s*Topic\s*$', '', channel, flags=re.I)
+    if re.search(r'VEVO$', channel) and len(channel) > 4:
+        channel = channel[:-4].strip()
+    artists = {openmusic.canonical(channel)} - {'', 'youtube'}
+    if re.search(r'\s+[–—-]\s+', title):
+        artist, title = re.split(r'\s+[–—-]\s+', title, maxsplit=1)
+        artists = {openmusic.canonical(artist)} - {''}
+    return title, openmusic.canonical(title), artists
+
+async def find_selected_mp3(name, artist, duration):
+    title, title_key, artists = selection_keys(name, artist)
+    if not title_key or not artists:
+        return None
+    candidates = await openmusic.search(title[:160], max_results=20)
+    for entry in candidates.values():
+        if (openmusic.canonical(entry.name) != title_key
+                or openmusic.canonical(entry.author) not in artists):
+            continue
+        if duration is None and entry.duration < 45:
+            continue
+        if duration is not None and abs(entry.duration - duration) > max(8, duration * .12):
+            continue
+        return entry
+    return None
+
+async def deliver_open_audio(c, track, code):
+    with TemporaryDirectory(prefix='musicbot-open-') as temp:
+        path = await openmusic.download(track, temp)
+        labels = OPEN_COPY[code]
+        credit = f'{track.name} · {track.author}' if track.author else track.name
+        caption = f'{credit}\n{track.licence}: {track.licence_url}\n{labels[6]}: {track.source}\n{labels[7]}'
+        await c.message.answer_audio(FSInputFile(path, filename='track.mp3'),
+                                     title=track.name[:64], performer=track.author[:64] or None,
+                                     caption=caption)
+    logger.info('Open MP3 delivered')
 
 @dp.callback_query(F.data.startswith('open:'))
 async def play_open(c: CallbackQuery, bot: Bot):
@@ -236,7 +280,18 @@ async def play_open(c: CallbackQuery, bot: Bot):
     track = OPEN_TRACKS.get((uid, c.data.split(':', 1)[1]))
     if not track:
         return await c.answer(OPEN_COPY[code][4], show_alert=True)
-    await send_open_audio(c, track, code)
+    if uid in BUSY or DOWNLOAD_SLOTS.locked():
+        return await c.answer(EXTRA[code][1], show_alert=True)
+    BUSY.add(uid)
+    try:
+        await c.answer(EXTRA[code][0])
+        async with DOWNLOAD_SLOTS:
+            await deliver_open_audio(c, track, code)
+    except Exception as exc:
+        logger.warning('Open MP3 failed: %s', type(exc).__name__)
+        await c.message.answer(OPEN_COPY[code][5])
+    finally:
+        BUSY.discard(uid)
 
 @dp.callback_query(F.data.startswith('play:'))
 async def play(c: CallbackQuery, bot: Bot):
@@ -248,18 +303,31 @@ async def play(c: CallbackQuery, bot: Bot):
     code = await language(bot, uid)
     if not youtube.VIDEO_ID.fullmatch(key) or not track:
         return await c.answer(OPEN_COPY[code][4], show_alert=True)
-    name, artist = track
-    title_key, artist_key = openmusic.canonical(name), openmusic.canonical(artist)
-    # Never send a similarly named file in place of the selected recording.
-    match = next((entry for (owner, _), entry in reversed(OPEN_TRACKS.items())
-                  if owner == uid and title_key and artist_key and artist != 'YouTube'
-                  and openmusic.canonical(entry.name) == title_key
-                  and openmusic.canonical(entry.author) == artist_key), None)
-    if match:
-        return await send_open_audio(c, match, code)
-    await c.answer()
-    link = InlineKeyboardButton(text=EXTRA[code][3], url=youtube.video_url(key))
-    await c.message.answer(f'{name} · {artist}', reply_markup=kb([[link, btn('⭐', f'save:{key}')]]))
+    if uid in BUSY or DOWNLOAD_SLOTS.locked():
+        return await c.answer(EXTRA[code][1], show_alert=True)
+    BUSY.add(uid)
+    name, artist, duration = track
+    try:
+        await c.answer(SELECT_COPY[code][1])
+        async with DOWNLOAD_SLOTS:
+            try:
+                match = await find_selected_mp3(name, artist, duration)
+                message = SELECT_COPY[code][2]
+            except Exception as exc:
+                logger.warning('Selected MP3 lookup failed: %s', type(exc).__name__)
+                match = None
+                message = OPEN_COPY[code][3]
+            if match:
+                try:
+                    await deliver_open_audio(c, match, code)
+                    return
+                except Exception as exc:
+                    logger.warning('Open MP3 failed: %s', type(exc).__name__)
+                    message = OPEN_COPY[code][5]
+        link = InlineKeyboardButton(text=EXTRA[code][3], url=youtube.video_url(key))
+        await c.message.answer(message, reply_markup=kb([[link, btn('⭐', f'save:{key}')]]))
+    finally:
+        BUSY.discard(uid)
 
 @dp.callback_query(F.data.startswith('save:'))
 async def save(c: CallbackQuery, bot: Bot):
@@ -270,7 +338,8 @@ async def save(c: CallbackQuery, bot: Bot):
     track = previous_track(uid, key)
     if not track or not youtube.VIDEO_ID.fullmatch(key):
         return await c.answer(T[await language(bot, uid)][4], show_alert=True)
-    db.execute('INSERT OR REPLACE INTO yt_favorites VALUES (?,?,?)', (uid, key, track[0]))
+    db.execute('INSERT OR REPLACE INTO yt_favorites (uid,track,title,artist,duration) VALUES (?,?,?,?,?)',
+               (uid, key, *track))
     db.commit()
     await c.answer(T[await language(bot, uid)][3])
 
